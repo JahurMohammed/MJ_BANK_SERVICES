@@ -46,3 +46,6 @@ target/
 
 # Logs
 *.log
+
+# Local generated application JAR
+app.jar
