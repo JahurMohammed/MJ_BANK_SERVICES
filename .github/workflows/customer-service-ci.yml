@@ -48,6 +48,13 @@ jobs:
             mdjahur/customer-service:latest
             mdjahur/customer-service:${{ github.sha }}
 
+      - name: Diagnose GitHub execution context
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch/Ref: $GITHUB_REF"
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Workflow: $GITHUB_WORKFLOW"
+
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
