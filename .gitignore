@@ -45,7 +45,7 @@ target/
 *.iml
 
 # Logs
-*.log
+*.logD:\DEMO-BACKEND\customer-service\.github\workflows\customer-service-ci.yml
 
 # Local generated application JAR
 app.jar

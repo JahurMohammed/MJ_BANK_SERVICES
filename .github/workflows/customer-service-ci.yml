@@ -13,8 +13,9 @@ permissions:
 
 jobs:
   build-and-push:
-    name: Build, Test and Push Docker Image
+    name: Build, Test, Push and Deploy
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout source code
@@ -48,49 +49,6 @@ jobs:
             mdjahur/customer-service:latest
             mdjahur/customer-service:${{ github.sha }}
 
-      - name: Diagnose GitHub execution context
-        run: |
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch/Ref: $GITHUB_REF"
-          echo "Event: $GITHUB_EVENT_NAME"
-          echo "Workflow: $GITHUB_WORKFLOW"
-
-      - name: Inspect OIDC token claims safely
-        env:
-          ACTIONS_ID_TOKEN_REQUEST_URL: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ${{ env.ACTIONS_ID_TOKEN_REQUEST_TOKEN }}
-        run: |
-          python - <<'PY'
-          import os
-          import json
-          import urllib.request
-          import urllib.parse
-          import base64
-
-          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-          url += "&" + urllib.parse.urlencode({
-              "audience": "sts.amazonaws.com"
-          })
-
-          request = urllib.request.Request(
-              url,
-              headers={
-                  "Authorization": "Bearer " +
-                  os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-              }
-          )
-
-          with urllib.request.urlopen(request) as response:
-              token = json.loads(response.read())["value"]
-
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-
-          for key in ["iss", "aud", "sub", "repository", "ref"]:
-              print(f"{key}: {claims.get(key)}")
-          PY
-
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -99,3 +57,109 @@ jobs:
 
       - name: Verify AWS authentication
         run: aws sts get-caller-identity
+
+      - name: Deploy Customer Service to EC2
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="mdjahur/customer-service:${IMAGE_TAG}"
+
+          cat > deploy.sh <<'SCRIPT'
+          set -Eeuo pipefail
+
+          IMAGE="mdjahur/customer-service:__IMAGE_TAG__"
+          OLD_IMAGE=""
+
+          echo "Pulling new image: $IMAGE"
+          docker pull "$IMAGE"
+
+          if docker inspect customer-service >/dev/null 2>&1; then
+            OLD_IMAGE=$(docker inspect --format '{{.Config.Image}}' customer-service)
+            echo "Previous image: $OLD_IMAGE"
+            docker rm -f customer-service
+          fi
+
+          echo "Starting new container..."
+          docker run -d \
+            --name customer-service \
+            --restart unless-stopped \
+            -p 8081:8081 \
+            -v customer-data:/app/data \
+            "$IMAGE"
+
+          echo "Checking application health..."
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8081/actuator/health | grep -q '"status":"UP"'; then
+              echo "Deployment successful. Application is healthy."
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "New deployment failed health check."
+
+          docker rm -f customer-service || true
+
+          if [ -n "$OLD_IMAGE" ]; then
+            echo "Rolling back to: $OLD_IMAGE"
+
+            docker run -d \
+              --name customer-service \
+              --restart unless-stopped \
+              -p 8081:8081 \
+              -v customer-data:/app/data \
+              "$OLD_IMAGE"
+          fi
+
+          exit 1
+          SCRIPT
+
+          sed -i "s|__IMAGE_TAG__|${IMAGE_TAG}|g" deploy.sh
+
+          jq -n --rawfile script deploy.sh \
+            '{commands: [$script]}' > ssm-parameters.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters file://ssm-parameters.json \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for i in $(seq 1 90); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --query "StandardOutputContent" \
+                --output text
+              exit 0
+            fi
+
+            if [[ "$STATUS" == "Failed" || "$STATUS" == "TimedOut" || "$STATUS" == "Cancelled" ]]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --output json
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Timed out waiting for deployment."
+          exit 1
