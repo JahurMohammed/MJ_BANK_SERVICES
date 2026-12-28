@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   build-and-push:
@@ -46,3 +47,12 @@ jobs:
           tags: |
             mdjahur/customer-service:latest
             mdjahur/customer-service:${{ github.sha }}
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS authentication
+        run: aws sts get-caller-identity
